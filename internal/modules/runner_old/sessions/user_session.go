@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -117,10 +118,9 @@ func validateFinalOrderSize(finalSz float64, calc *models.SizeCalcResult) error 
 	return nil
 }
 
-// OpenPositionWithTpSl открывает рыночный ордер и пытается поставить TP/SL.
-// Возвращает orderID рыночного ордера (если успешно) или ошибку.
-// OpenPositionWithTpSl открывает рыночный ордер и пытается поставить TP/SL.
-// Возвращает orderID рыночного ордера (если успешно) или ошибку.
+// OpenPositionWithTpSl submits the entry and tries to place its protection.
+// Once the exchange acknowledges the entry, the result must be recorded even
+// when protection fails and the emergency exit has only been submitted.
 func (s *UserSession) OpenPositionWithTpSl(
 	ctx context.Context,
 	sig models.Signal,
@@ -168,7 +168,6 @@ func (s *UserSession) OpenPositionWithTpSl(
 	}
 
 	cfg := s.SettingsSnapshot()
-	ts := cfg.TradingSettings
 	if observation := s.observeResearchSettings("open", cfg); observation != nil {
 		if params.ResearchEntry == nil {
 			params.ResearchEntry = s.researchEntryObservation(params, models.Instrument{}, nil)
@@ -189,7 +188,7 @@ func (s *UserSession) OpenPositionWithTpSl(
 	}
 
 	log.Printf(
-		"[OPEN CHECK] inst=%s dir=%s posSide=%s size=%.8f normalized=%.8f riskUSDT=%.8f entry=%.8f sl=%.8f tp=%.8f lev=%d chat=%d key=%t secret=%t pass=%t",
+		"[OPEN CHECK] inst=%s dir=%s posSide=%s size=%.8f normalized=%.8f riskUSDT=%.8f entry=%.8f sl=%.8f tp=%.8f lev=%d",
 		sig.InstID,
 		params.Direction,
 		posSide,
@@ -200,10 +199,6 @@ func (s *UserSession) OpenPositionWithTpSl(
 		params.SL,
 		params.TP,
 		params.Leverage,
-		s.User.TelegramID,
-		ts.OKXAPIKey != "",
-		ts.OKXAPISecret != "",
-		ts.OKXPassphrase != "",
 	)
 
 	// Fresh exchange state, not the local cache: manual/untracked positions
@@ -211,6 +206,9 @@ func (s *UserSession) OpenPositionWithTpSl(
 	positions, err := s.Okx.OpenPositions(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("verify exchange positions before entry: %w", err)
+	}
+	if issues := exchangeExposureIssues(positions, openTrades); len(issues) > 0 {
+		return nil, fmt.Errorf("%w: %s", ErrUnreconciledExposure, strings.Join(issues, "; "))
 	}
 	if err := rejectExistingExchangePosition(positions, sig.InstID); err != nil {
 		return nil, err
@@ -226,6 +224,10 @@ func (s *UserSession) OpenPositionWithTpSl(
 	)
 	if err != nil {
 		return nil, s.entryRestrictions.record(ctx, s.Repo, s.User.TelegramID, sig.InstID, fmt.Errorf("PlaceMarket: %w", err))
+	}
+
+	if strings.TrimSpace(orderID) == "" {
+		return nil, errors.New("OKX returned success without an entry order ID")
 	}
 
 	entryPrice := params.Entry
@@ -249,36 +251,40 @@ func (s *UserSession) OpenPositionWithTpSl(
 		}
 	}
 
-	slAlgoId, err := s.Okx.PlaceSingleAlgo(ctx, sig.InstID, posSide, params.Size, params.SL, false)
-	if err != nil {
-		s.Notifier.SendF(ctx, s.User.TelegramID,
-			"⚠️ [%s] SL не выставлен на OKX: %v", sig.InstID, err)
+	result := &models.OpenResult{
+		PosSide: posSide,
+		Entry:   entryPrice,
+		EntryAt: entryAt,
+		OrderID: orderID,
+		Fills:   entryFills,
+	}
+	slAlgoID, slErr := s.Okx.PlaceSingleAlgo(ctx, sig.InstID, posSide, params.Size, params.SL, false)
+	if slErr == nil && strings.TrimSpace(slAlgoID) == "" {
+		slErr = errors.New("OKX returned success without a stop order ID")
+	}
+
+	var protectionErr error
+	if slErr != nil {
 		if _, closeErr := s.Okx.CloseMarket(ctx, sig.InstID, posSide, params.Size); closeErr != nil {
-			return nil, fmt.Errorf("place SL: %w; emergency close: %v", err, closeErr)
+			protectionErr = fmt.Errorf("place SL: %w; emergency close: %v", slErr, closeErr)
+		} else {
+			protectionErr = fmt.Errorf("place SL: %w; emergency close order submitted", slErr)
 		}
-		return nil, fmt.Errorf("place SL: %w; position closed immediately", err)
+	} else {
+		result.SLAlgoID = slAlgoID
+		tpAlgoID, tpErr := s.Okx.PlaceSingleAlgo(ctx, sig.InstID, posSide, params.Size, params.TP, true)
+		if tpErr != nil {
+			s.Notifier.SendF(ctx, s.User.TelegramID,
+				"⚠️ [%s] TP не выставлен на OKX: %v", sig.InstID, tpErr)
+		} else {
+			result.TPAlgoID = tpAlgoID
+		}
 	}
 
-	tpAlgoId, err := s.Okx.PlaceSingleAlgo(ctx, sig.InstID, posSide, params.Size, params.TP, true)
-	if err != nil {
-		s.Notifier.SendF(ctx, s.User.TelegramID,
-			"⚠️ [%s] TP не выставлен на OKX: %v", sig.InstID, err)
-	}
-
-	var researchEvidence *models.ResearchEntryEvidence
 	if s.Config != nil && s.Config.ResearchCapture.Enabled {
-		researchEvidence = researchFillEvidence(entryFills, researchExpectedSize, fillErr)
+		result.ResearchEvidence = researchFillEvidence(entryFills, researchExpectedSize, fillErr)
 	}
-	return &models.OpenResult{
-		ResearchEvidence: researchEvidence,
-		PosSide:          posSide,
-		SLAlgoID:         slAlgoId,
-		TPAlgoID:         tpAlgoId,
-		Entry:            entryPrice,
-		EntryAt:          entryAt,
-		OrderID:          orderID,
-		Fills:            entryFills,
-	}, nil
+	return result, protectionErr
 }
 
 func latestFillTime(fills []models.TradeFill, fallback time.Time) time.Time {
@@ -337,6 +343,9 @@ func (s *UserSession) canSend(key string, every time.Duration) bool {
 	now := time.Now()
 	if t, ok := s.LastMsgAt[key]; ok && now.Sub(t) < every {
 		return false
+	}
+	if s.LastMsgAt == nil {
+		s.LastMsgAt = make(map[string]time.Time)
 	}
 	s.LastMsgAt[key] = now
 	return true

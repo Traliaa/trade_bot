@@ -17,13 +17,13 @@ func (s *UserSession) SyncClosedTrades(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if len(openTrades) == 0 {
-		return nil
-	}
-
 	openPos, err := s.Okx.OpenPositions(ctx)
 	if err != nil {
 		return err
+	}
+
+	if issues := exchangeExposureIssues(openPos, openTrades); len(issues) > 0 && s.canSend("exchange-exposure", 15*time.Minute) {
+		s.Logger.Warn("exchange exposure requires reconciliation", zap.Strings("issues", issues))
 	}
 
 	okxOpen := make(map[string]models.OpenPosition, len(openPos))

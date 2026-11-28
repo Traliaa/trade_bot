@@ -62,6 +62,9 @@ type TradePayload struct {
 	TakeProfit      float64 `json:"take_profit"`
 	Leverage        int64   `json:"leverage"`
 
+	// EntryProtectionFailed records that OKX accepted the entry without confirming its initial stop.
+	EntryProtectionFailed bool `json:"entry_protection_failed,omitempty"`
+
 	OpenOrderID string  `json:"open_order_id,omitempty"`
 	AlgoID      string  `json:"algo_id,omitempty"`    // Тут ID Стоп-Лосса
 	TPAlgoID    string  `json:"tp_algo_id,omitempty"` // НОВОЕ ПОЛЕ

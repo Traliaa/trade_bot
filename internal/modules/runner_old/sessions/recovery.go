@@ -48,7 +48,7 @@ func (s *UserSession) RestoreTrailStates(ctx context.Context) error {
 }
 func trailStateFromTrade(tr models.TradeRecord) *models.PositionTrailState {
 	p := tr.Payload
-	if p.PosSide == "" || p.EntryPrice <= 0 || p.StopLoss <= 0 || p.EntrySize <= 0 {
+	if p.EntryProtectionFailed || p.PosSide == "" || p.EntryPrice <= 0 || p.StopLoss <= 0 || p.EntrySize <= 0 {
 		return nil
 	}
 

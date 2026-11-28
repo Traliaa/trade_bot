@@ -52,8 +52,11 @@ func TestCaptureOnOffTradeParity(t *testing.T) {
 	}
 	old := http.DefaultTransport
 	defer func() { http.DefaultTransport = old }()
-	for _, failSL := range []bool{false, true} {
-		t.Run(fmt.Sprintf("sl_failure_%t", failSL), func(t *testing.T) {
+	for _, tc := range []struct {
+		failSL, failClose bool
+	}{{}, {failSL: true}, {failSL: true, failClose: true}} {
+		failSL, failClose := tc.failSL, tc.failClose
+		t.Run(fmt.Sprintf("sl_failure_%t_close_failure_%t", failSL, failClose), func(t *testing.T) {
 			var baseline []string
 			for _, enabled := range []bool{false, true} {
 				cfg := models.Settings{TradingSettings: models.TradingSettings{RiskPct: 10, Leverage: 2, StopPct: 5, TakeProfitRR: 3, OKXAPIKey: "fixture", OKXAPISecret: "fixture", OKXPassphrase: "fixture"}}
@@ -79,7 +82,11 @@ func TestCaptureOnOffTradeParity(t *testing.T) {
 					case "/api/v5/account/set-leverage":
 						body = `{"code":"0","data":[]}`
 					case "/api/v5/trade/order":
-						body = `{"code":"0","data":[{"ordId":"fixture-order","sCode":"0"}]}`
+						if failClose && strings.Contains(string(raw), `"reduceOnly":true`) {
+							body = `{"code":"1","data":[{"sCode":"51000","sMsg":"fixture close rejection"}]}`
+						} else {
+							body = `{"code":"0","data":[{"ordId":"fixture-order","sCode":"0"}]}`
+						}
 					case "/api/v5/trade/fills":
 						body = `{"code":"0","data":[{"instId":"ETH-USDT-SWAP","posSide":"long","side":"buy","ordId":"fixture-order","fillPx":"101","fillSz":"2","fee":"-0.01","fillPnl":"0","tradeId":"fixture-fill","ts":"1791356400001","fillTime":"1791356400000"}]}`
 					case "/api/v5/trade/order-algo":
@@ -109,8 +116,13 @@ func TestCaptureOnOffTradeParity(t *testing.T) {
 					if enabled && (p.ResearchEntry.Planned.Entry != 100 || p.ResearchEntry.Planned.Size != 2 || result.ResearchEvidence.TimeSource != "exchange_record" || result.ResearchEvidence.Status != "incomplete" || len(p.ResearchEntry.Settings) != 3) {
 						t.Fatal("entry observations not wired")
 					}
-				} else if algos != 1 || !strings.Contains(calls[len(calls)-1], `"reduceOnly":true`) {
-					t.Fatal("emergency close changed")
+				} else {
+					if algos != 1 || !strings.Contains(calls[len(calls)-1], `"reduceOnly":true`) {
+						t.Fatal("emergency close changed")
+					}
+					if result == nil || result.OrderID != "fixture-order" || result.Entry != 101 || len(result.Fills) != 1 || result.SLAlgoID != "" {
+						t.Fatalf("accepted entry evidence lost on protection failure: %+v", result)
+					}
 				}
 				if !enabled {
 					baseline = calls

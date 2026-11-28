@@ -262,112 +262,127 @@ func (r *Service) OnSignal(ctx context.Context, sig models.Signal) {
 			}
 		}
 
-		// 3. открытие позиции
-		r.countDecision("order_attempts")
-		res, err := sess.OpenPositionWithTpSl(ctx, sig, params)
-		if err != nil {
-			r.countDecision("order_error")
-			var blocked *sessions.EntryBlockedError
-			if errors.As(err, &blocked) {
-				r.countDecision("instrument_restricted")
-				if blocked.PersistenceErr != nil {
-					r.Logger.Error("persist instrument restriction failed", zap.Error(blocked.PersistenceErr), zap.String("instId", sig.InstID))
-				}
-				if blocked.First {
-					sess.Notifier.SendF(ctx, sess.User.TelegramID, "⛔️ [%s] OKX запретила торговлю для этого аккаунта (51155). Новые входы исключены; сопровождение открытых позиций продолжается.", sig.InstID)
-				}
-				continue
+		r.executeEntry(ctx, sess, sig, params, side)
+	}
+}
+
+func (r *Service) executeEntry(ctx context.Context, sess *sessions.UserSession, sig models.Signal, params *models.TradeParams, side string) {
+	// Match the session's ordering for reconciliation and protective orders.
+	sess.TrailExecMu.Lock()
+	defer sess.TrailExecMu.Unlock()
+
+	r.countDecision("order_attempts")
+	res, openErr := sess.OpenPositionWithTpSl(ctx, sig, params)
+	if res == nil {
+		if errors.Is(openErr, sessions.ErrUnreconciledExposure) {
+			r.notifyReject(ctx, sess, "exchange_exposure", "⚠️ Новые входы приостановлены: %v", openErr)
+			return
+		}
+		r.countDecision("order_error")
+		var blocked *sessions.EntryBlockedError
+		if errors.As(openErr, &blocked) {
+			r.countDecision("instrument_restricted")
+			if blocked.PersistenceErr != nil {
+				r.Logger.Error("persist instrument restriction failed", zap.Error(blocked.PersistenceErr), zap.String("instId", sig.InstID))
 			}
-			sess.Notifier.SendF(ctx, sess.User.TelegramID,
-				"❗️ [%s] Ошибка открытия ордера: %v",
-				sig.InstID, err,
-			)
-			continue
+			if blocked.First {
+				sess.Notifier.SendF(ctx, sess.User.TelegramID, "⛔️ [%s] OKX запретила торговлю для этого аккаунта (51155). Новые входы исключены; сопровождение открытых позиций продолжается.", sig.InstID)
+			}
+			return
 		}
+		sess.Notifier.SendF(ctx, sess.User.TelegramID,
+			"❗️ [%s] Ошибка открытия ордера: %v",
+			sig.InstID, openErr,
+		)
+		return
+	}
 
-		r.countDecision("opened")
-		now := res.EntryAt
-		if now.IsZero() {
-			now = time.Now().UTC()
-		}
+	r.countDecision("opened")
+	if openErr != nil {
+		r.countDecision("entry_protection_failed")
+		r.Logger.Error("accepted entry has no confirmed stop", zap.Error(openErr), zap.String("instId", sig.InstID))
+	}
+	now := res.EntryAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 
-		trade := models.TradeRecord{
-			GUID:        uuid.New(),
-			UserID:      sess.User.TelegramID,
-			InstID:      sig.InstID,
-			Strategy:    string(sig.Strategy),
-			Timeframe:   sig.TF,
-			Status:      models.TradeStatusOpen,
-			CloseReason: models.CloseReasonUnknown,
-			EntryAt:     now,
-			CreatedAt:   now,
-			UpdatedAt:   now,
-			Payload: models.TradePayload{
-				PosSide:          res.PosSide,
-				Side:             side,
-				EntryPrice:       res.Entry,
-				SignalPrice:      sig.Price,
-				EntrySize:        params.Size,
-				StopLoss:         params.SL,
-				TakeProfit:       params.TP,
-				Leverage:         int64(sess.User.Settings.TradingSettings.Leverage),
-				OpenOrderID:      res.OrderID,
-				AlgoID:           res.SLAlgoID,
-				RiskDist:         params.RiskDist,
-				PlannedRiskUSDT:  actualRiskUSDT(params),
-				CtVal:            params.SizeMeta.CtVal,
-				TPAlgoID:         res.TPAlgoID,
-				EntrySlippageBps: entrySlippageBps(sig.Price, res.Entry, res.PosSide),
-				TotalFees:        entryFillFees(res.Fills),
-				ConfigSnapshot:   tradeConfigSnapshot(sess, r.strategy),
+	trade := models.TradeRecord{
+		GUID:        uuid.New(),
+		UserID:      sess.User.TelegramID,
+		InstID:      sig.InstID,
+		Strategy:    string(sig.Strategy),
+		Timeframe:   sig.TF,
+		Status:      models.TradeStatusOpen,
+		CloseReason: models.CloseReasonUnknown,
+		EntryAt:     now,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+		Payload: models.TradePayload{
+			PosSide:               res.PosSide,
+			Side:                  side,
+			EntryPrice:            res.Entry,
+			SignalPrice:           sig.Price,
+			EntrySize:             params.Size,
+			StopLoss:              params.SL,
+			TakeProfit:            params.TP,
+			Leverage:              int64(sess.User.Settings.TradingSettings.Leverage),
+			OpenOrderID:           res.OrderID,
+			EntryProtectionFailed: openErr != nil,
+			AlgoID:                res.SLAlgoID,
+			RiskDist:              params.RiskDist,
+			PlannedRiskUSDT:       actualRiskUSDT(params),
+			CtVal:                 params.SizeMeta.CtVal,
+			TPAlgoID:              res.TPAlgoID,
+			EntrySlippageBps:      entrySlippageBps(sig.Price, res.Entry, res.PosSide),
+			TotalFees:             entryFillFees(res.Fills),
+			ConfigSnapshot:        tradeConfigSnapshot(sess, r.strategy),
 
-				EntrySignalScore:       sig.Diagnostics.Score,
-				EntryOppositeScore:     sig.Diagnostics.OppositeScore,
-				EntryRetestLevel:       sig.Diagnostics.RetestLevel,
-				EntryRetestDistancePct: sig.Diagnostics.RetestDistancePct,
-				EntryClosePos:          sig.Diagnostics.ClosePos,
-				EntryImpulseBodyPct:    sig.Diagnostics.ImpulseBodyPct,
-				EntryHTFBias:           string(sig.Diagnostics.HTFBias),
-				EntryChannelWidthPct:   sig.Diagnostics.ChannelWidthPct,
-				EntryCompressed:        sig.Diagnostics.Compressed,
-				EntryVolatilityOK:      sig.Diagnostics.VolatilityOK,
-				EntryVolumeRatio:       sig.Diagnostics.VolumeRatio,
-				EntryRetestScore:       sig.Diagnostics.RetestScore,
-				EntryCloseScore:        sig.Diagnostics.CloseScore,
-				EntryReclaimScore:      sig.Diagnostics.ReclaimScore,
-				EntryImpulseScore:      sig.Diagnostics.ImpulseScore,
-				EntryStructureScore:    sig.Diagnostics.StructureScore,
-			},
-		}
+			EntrySignalScore:       sig.Diagnostics.Score,
+			EntryOppositeScore:     sig.Diagnostics.OppositeScore,
+			EntryRetestLevel:       sig.Diagnostics.RetestLevel,
+			EntryRetestDistancePct: sig.Diagnostics.RetestDistancePct,
+			EntryClosePos:          sig.Diagnostics.ClosePos,
+			EntryImpulseBodyPct:    sig.Diagnostics.ImpulseBodyPct,
+			EntryHTFBias:           string(sig.Diagnostics.HTFBias),
+			EntryChannelWidthPct:   sig.Diagnostics.ChannelWidthPct,
+			EntryCompressed:        sig.Diagnostics.Compressed,
+			EntryVolatilityOK:      sig.Diagnostics.VolatilityOK,
+			EntryVolumeRatio:       sig.Diagnostics.VolumeRatio,
+			EntryRetestScore:       sig.Diagnostics.RetestScore,
+			EntryCloseScore:        sig.Diagnostics.CloseScore,
+			EntryReclaimScore:      sig.Diagnostics.ReclaimScore,
+			EntryImpulseScore:      sig.Diagnostics.ImpulseScore,
+			EntryStructureScore:    sig.Diagnostics.StructureScore,
+		},
+	}
 
-		recorder := researchEntryRecorder{
-			cfg: r.config.ResearchCapture, build: cachedResearchBuild,
-			newID: newResearchCaptureID, count: r.countDecision, create: r.Repository.CreateTradeHistory,
-		}
-		if err := recorder.save(ctx, trade, params, res); err != nil {
-			r.Logger.Error("create trade history failed",
-				zap.Error(err),
-				zap.String("instId", sig.InstID),
-				zap.Int64("userID", sess.User.TelegramID),
-			)
-		} else if err := r.Repository.UpsertTradeFills(ctx, tradeFillRecords(trade, res.Fills, models.TradeFillRoleEntry)); err != nil {
-			r.Logger.Error("persist entry fills failed",
-				zap.Error(err),
-				zap.String("tradeID", trade.GUID.String()),
-				zap.String("instId", sig.InstID),
-			)
-		}
+	recorder := researchEntryRecorder{
+		cfg: r.config.ResearchCapture, build: cachedResearchBuild,
+		newID: newResearchCaptureID, count: r.countDecision, create: r.Repository.CreateTradeHistory,
+	}
+	// An external entry is irreversible. Allow a bounded attempt to record
+	// its outcome even if the signal context was canceled in the meantime.
+	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	saveErr := recorder.save(saveCtx, trade, params, res)
+	if saveErr != nil {
+		r.countDecision("entry_history_failed")
+		r.Logger.Error("create trade history failed",
+			zap.Error(saveErr),
+			zap.String("instId", sig.InstID),
+		)
+	} else if err := r.Repository.UpsertTradeFills(saveCtx, tradeFillRecords(trade, res.Fills, models.TradeFillRoleEntry)); err != nil {
+		r.Logger.Error("persist entry fills failed",
+			zap.Error(err),
+			zap.String("tradeID", trade.GUID.String()),
+			zap.String("instId", sig.InstID),
+		)
+	}
 
-		// 4. уведомление об успешном открытии
-		msg := formatOpenPositionMessage(sig, res, params)
-		sess.Notifier.Send(ctx, sess.User.TelegramID, msg)
+	cancelSave()
 
-		// 5. сохраняем трейл-состояние
-		if res.SLAlgoID == "" {
-			continue
-		}
-
-		key := models.PosKey{sig.InstID, res.PosSide}
+	if openErr == nil && res.SLAlgoID != "" {
+		key := models.PosKey{InstID: sig.InstID, PosSide: res.PosSide}
 
 		sess.TrailMu.Lock()
 		if sess.TrailStates == nil {
@@ -388,6 +403,20 @@ func (r *Service) OnSignal(ctx context.Context, sig models.Signal) {
 			OpenedAt: now,
 		}
 		sess.TrailMu.Unlock()
+	}
+
+	switch {
+	case openErr != nil && saveErr != nil:
+		sess.Notifier.SendF(ctx, sess.User.TelegramID,
+			"⚠️ [%s] OKX приняла вход, SL не подтверждён и история не сохранена. Проверь позицию на бирже: %v", sig.InstID, openErr)
+	case openErr != nil:
+		sess.Notifier.SendF(ctx, sess.User.TelegramID,
+			"⚠️ [%s] OKX приняла вход, SL не подтверждён. Проверь позицию на бирже: %v", sig.InstID, openErr)
+	case saveErr != nil:
+		sess.Notifier.SendF(ctx, sess.User.TelegramID,
+			"⚠️ [%s] Вход принят, но не удалось записать сделку. Проверь позицию на бирже.", sig.InstID)
+	default:
+		sess.Notifier.Send(ctx, sess.User.TelegramID, formatOpenPositionMessage(sig, res, params))
 	}
 }
 
