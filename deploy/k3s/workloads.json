@@ -41,7 +41,7 @@
             "containers": [
               {
                 "name": "trade-bot",
-                "image": "ghcr.io/traliaa/trade-bot-backend@sha256:5084e5dde00d9e096fc81970c4318f65a0264cf554742515f6d59fab86a2c160",
+                "image": "ghcr.io/traliaa/trade-bot-backend@sha256:9beea792e8527c9860cb19c1c74ba453f760abb45eba2521198857de9ed82746",
                 "imagePullPolicy": "IfNotPresent",
                 "ports": [
                   {
@@ -211,7 +211,7 @@
             "containers": [
               {
                 "name": "trade-webapp",
-                "image": "ghcr.io/traliaa/trade-bot-frontend@sha256:352b0c737f910e0acc229b2120286d4a4e4239330440a8836918076d928c2cce",
+                "image": "ghcr.io/traliaa/trade-bot-frontend@sha256:37c34ec99670792a4c24305d959d56177fd688b337265511b656404ba6bea988",
                 "imagePullPolicy": "IfNotPresent",
                 "ports": [
                   {
