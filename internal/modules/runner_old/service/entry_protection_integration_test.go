@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -55,7 +56,7 @@ func TestExchangeExposureBlocksNewEntryAndFailedProtectionPersists(t *testing.T)
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	for _, file := range []string{"0003_add_trade_history.sql", "0004_add_trade_fills.sql", "0007_instrument_entry_blocks.sql", "0008_add_research_entry_snapshot.sql"} {
+	for _, file := range []string{"0003_add_trade_history.sql", "0004_add_trade_fills.sql", "0007_instrument_entry_blocks.sql", "0008_add_research_entry_snapshot.sql", "0009_entry_intents.sql"} {
 		raw, err := os.ReadFile("../../../../migrations/" + file)
 		if err != nil {
 			t.Fatal(err)
@@ -69,6 +70,10 @@ func TestExchangeExposureBlocksNewEntryAndFailedProtectionPersists(t *testing.T)
 
 	previousTransport := http.DefaultTransport
 	defer func() { http.DefaultTransport = previousTransport }()
+	repo := pg.NewUser(db.NewPgTxManager(pool))
+	settings := models.Settings{TradingSettings: models.TradingSettings{OKXAPIKey: "test", OKXAPISecret: "test", OKXPassphrase: "test"}}
+	user := &models.UserSettings{TelegramID: time.Now().UnixNano(), Settings: settings}
+	client := okx.NewClient(user)
 	var marketOrders int
 	var exposureOpen bool
 	http.DefaultTransport = entryTestTransport(func(r *http.Request) (*http.Response, error) {
@@ -90,6 +95,16 @@ func TestExchangeExposureBlocksNewEntryAndFailedProtectionPersists(t *testing.T)
 			if strings.Contains(string(raw), `"reduceOnly":true`) {
 				response = `{"code":"1","data":[{"sCode":"51000","sMsg":"close rejected"}]}`
 			} else {
+				var order struct {
+					ClientID string `json:"clOrdId"`
+				}
+				if err := json.Unmarshal(raw, &order); err != nil {
+					t.Fatal(err)
+				}
+				intents, err := repo.ListEntryIntents(ctx, user.TelegramID, client.EntryAccountFingerprint())
+				if err != nil || len(intents) != 1 || intents[0].ClientID() != order.ClientID || len(order.ClientID) != 32 {
+					t.Fatalf("market request lacked a committed entry intent: count=%d err=%v", len(intents), err)
+				}
 				marketOrders++
 				exposureOpen = true
 				response = `{"code":"0","data":[{"ordId":"accepted-entry","sCode":"0"}]}`
@@ -104,13 +119,10 @@ func TestExchangeExposureBlocksNewEntryAndFailedProtectionPersists(t *testing.T)
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(response))}, nil
 	})
 
-	repo := pg.NewUser(db.NewPgTxManager(pool))
-	settings := models.Settings{TradingSettings: models.TradingSettings{OKXAPIKey: "test", OKXAPISecret: "test", OKXPassphrase: "test"}}
-	user := &models.UserSettings{TelegramID: time.Now().UnixNano(), Settings: settings}
 	notifier := &entryTestNotifier{}
 	logger := zap.NewNop()
 	cfg := &config.Config{}
-	sess := &sessions.UserSession{Base: base.Base{Logger: logger}, Config: cfg, User: user, Repo: repo, Okx: okx.NewClient(user), Notifier: notifier}
+	sess := &sessions.UserSession{Base: base.Base{Logger: logger}, Config: cfg, User: user, Repo: repo, Okx: client, Notifier: notifier}
 	sess.InitSettings(settings)
 	r := &Service{Base: base.Base{Logger: logger}, Repository: repo, config: cfg, strategy: &strategy.Service{}}
 	params := models.TradeParams{Direction: "BUY", Entry: 100, Size: 2, SL: 95, TP: 115, RiskDist: 5,

@@ -2,6 +2,8 @@ package models
 
 import (
 	"time"
+
+	"github.com/google/uuid"
 )
 
 type PosKey struct {
@@ -19,6 +21,7 @@ type CachedPos struct {
 }
 
 type OpenResult struct {
+	EntryID          uuid.UUID
 	ResearchEvidence *ResearchEntryEvidence `json:"-"`
 	PosSide          string                 // "long"/"short"
 	TPAlgoID         string                 // TP algoId

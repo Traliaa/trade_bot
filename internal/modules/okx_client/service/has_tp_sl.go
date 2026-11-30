@@ -16,6 +16,7 @@ type algoPendingItem struct {
 	AlgoID      string `json:"algoId"`
 	Side        string `json:"side"`
 	Size        string `json:"sz"`
+	Mode        string `json:"tdMode"`
 	SLType      string `json:"slTriggerPxType"`
 	SLOrdPx     string `json:"slOrdPx"`
 	TPOrdPx     string `json:"tpOrdPx"`
@@ -100,8 +101,8 @@ func (c *Client) listAlgoPendingType(ctx context.Context, instID, orderType stri
 // ProtectiveOrder exposes enough exchange evidence to reconcile protection,
 // not merely its presence. OCO orders retain both legs under a single ID.
 type ProtectiveOrder struct {
-	ID, OrderType, SLType string
-	Size, SL, TP          float64
+	ID, OrderType, SLType, MarginMode string
+	Size, SL, TP                      float64
 }
 
 func (c *Client) PendingProtection(ctx context.Context, instID, posSide string) ([]ProtectiveOrder, error) {
@@ -130,7 +131,7 @@ func (c *Client) PendingProtection(ctx context.Context, instID, posSide string) 
 			if it.AlgoID == "" || it.Side != wantSide || !validTriggerPrice(it.Size) {
 				return nil, fmt.Errorf("unrecognized protective order for %s", instID)
 			}
-			order := ProtectiveOrder{ID: it.AlgoID, OrderType: kind, SLType: it.SLType}
+			order := ProtectiveOrder{ID: it.AlgoID, OrderType: kind, SLType: it.SLType, MarginMode: it.Mode}
 			order.Size, _ = strconv.ParseFloat(it.Size, 64)
 			if it.SlTriggerPx != "" && it.SlTriggerPx != "0" {
 				if !validTriggerPrice(it.SlTriggerPx) || it.SLOrdPx != "-1" || (it.SLType != "last" && it.SLType != "") {

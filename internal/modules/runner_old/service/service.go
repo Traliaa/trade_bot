@@ -274,6 +274,10 @@ func (r *Service) executeEntry(ctx context.Context, sess *sessions.UserSession, 
 	r.countDecision("order_attempts")
 	res, openErr := sess.OpenPositionWithTpSl(ctx, sig, params)
 	if res == nil {
+		if errors.Is(openErr, pg.ErrEntryIntentPending) {
+			r.notifyReject(ctx, sess, "entry_intent_pending", "⚠️ [%s] Предыдущая заявка требует сверки с OKX.", sig.InstID)
+			return
+		}
 		if errors.Is(openErr, sessions.ErrUnreconciledExposure) {
 			r.notifyReject(ctx, sess, "exchange_exposure", "⚠️ Новые входы приостановлены: %v", openErr)
 			return
@@ -308,7 +312,7 @@ func (r *Service) executeEntry(ctx context.Context, sess *sessions.UserSession, 
 	}
 
 	trade := models.TradeRecord{
-		GUID:        uuid.New(),
+		GUID:        res.EntryID,
 		UserID:      sess.User.TelegramID,
 		InstID:      sig.InstID,
 		Strategy:    string(sig.Strategy),
@@ -359,7 +363,14 @@ func (r *Service) executeEntry(ctx context.Context, sess *sessions.UserSession, 
 
 	recorder := researchEntryRecorder{
 		cfg: r.config.ResearchCapture, build: cachedResearchBuild,
-		newID: newResearchCaptureID, count: r.countDecision, create: r.Repository.CreateTradeHistory,
+		newID: newResearchCaptureID, count: r.countDecision,
+		create: func(ctx context.Context, trade models.TradeRecord) error {
+			recorded, err := r.Repository.CompleteEntry(ctx, trade, tradeFillRecords(trade, res.Fills, models.TradeFillRoleEntry))
+			if err == nil && !recorded {
+				return errors.New("entry reservation unavailable")
+			}
+			return err
+		},
 	}
 	// An external entry is irreversible. Allow a bounded attempt to record
 	// its outcome even if the signal context was canceled in the meantime.
@@ -371,17 +382,11 @@ func (r *Service) executeEntry(ctx context.Context, sess *sessions.UserSession, 
 			zap.Error(saveErr),
 			zap.String("instId", sig.InstID),
 		)
-	} else if err := r.Repository.UpsertTradeFills(saveCtx, tradeFillRecords(trade, res.Fills, models.TradeFillRoleEntry)); err != nil {
-		r.Logger.Error("persist entry fills failed",
-			zap.Error(err),
-			zap.String("tradeID", trade.GUID.String()),
-			zap.String("instId", sig.InstID),
-		)
 	}
 
 	cancelSave()
 
-	if openErr == nil && res.SLAlgoID != "" {
+	if saveErr == nil && openErr == nil && res.SLAlgoID != "" {
 		key := models.PosKey{InstID: sig.InstID, PosSide: res.PosSide}
 
 		sess.TrailMu.Lock()
@@ -580,6 +585,8 @@ func (r *Service) GetUserStatus(ctx context.Context, userID int64) (models.UserS
 	if ok && sess != nil {
 		status.BotRunning = true
 		status.Account = sess.AccountSnapshot()
+		exchangePositions := sess.UntrackedPositionSnapshot(openTrades, time.Now())
+		status.ExchangePositions = &exchangePositions
 	}
 
 	return status, nil

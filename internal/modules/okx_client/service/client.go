@@ -44,6 +44,12 @@ func NewClient(cfg *models.UserSettings) *Client {
 	}
 }
 
+func (c *Client) MatchesCredentials(settings models.TradingSettings) bool {
+	return c.apiKey == settings.OKXAPIKey &&
+		c.apiSecret == settings.OKXAPISecret &&
+		c.passph == settings.OKXPassphrase
+}
+
 func (c *Client) SetPrice(symbol string, price float64) {
 	c.mu.Lock()
 	//c.prices[symbol] = price
@@ -203,6 +209,17 @@ func (c *Client) PlaceMarket(
 	vol float64,
 	side, leverage, openType int,
 ) (string, error) {
+	return c.placeMarket(ctx, instID, vol, side, leverage, "")
+}
+
+func (c *Client) PlaceEntryMarket(ctx context.Context, instID string, vol float64, side, leverage int, clientID string) (string, error) {
+	if clientID == "" {
+		return "", errors.New("entry requires a client order ID")
+	}
+	return c.placeMarket(ctx, instID, vol, side, leverage, clientID)
+}
+
+func (c *Client) placeMarket(ctx context.Context, instID string, vol float64, side, leverage int, clientID string) (string, error) {
 
 	if c.apiKey == "" || c.apiSecret == "" || c.passph == "" {
 		return "", errors.New("okx creds empty")
@@ -250,6 +267,9 @@ func (c *Client) PlaceMarket(
 		"posSide": posSide,
 		"ordType": "market",
 		"sz":      sz,
+	}
+	if clientID != "" {
+		body["clOrdId"] = clientID
 	}
 
 	payload, _ := json.Marshal(body)

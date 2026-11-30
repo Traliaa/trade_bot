@@ -18,6 +18,7 @@ import (
 	"trade_bot/internal/modules/repository/pg"
 
 	tgbot "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
 
@@ -47,9 +48,13 @@ type UserSession struct {
 	TrailExecMu sync.Mutex
 	TrailStates map[models.PosKey]*models.PositionTrailState
 
-	ExchangeMu          sync.RWMutex
-	ExchangePositions   map[models.PosKey]models.CachedPos
-	ExchangePositionsAt time.Time
+	ExchangeMu              sync.RWMutex
+	ExchangePositions       map[models.PosKey]models.CachedPos
+	ExchangePositionsAt     time.Time
+	positionSnapshot        []models.OpenPosition
+	positionSnapshotClient  *okx_client.Client
+	positionRecoveryReasons map[models.PosKey]string
+	positionRecoveryDefault string
 	//// трейлинг состояние
 	//Positions map[string]*models.PositionTrailState // key = instId:posSide
 	//
@@ -175,7 +180,6 @@ func (s *UserSession) OpenPositionWithTpSl(
 		params.ResearchEntry.Settings = append(params.ResearchEntry.Settings, *observation)
 	}
 
-	openType := 1
 	var sideInt int
 
 	switch strings.ToUpper(params.Direction) {
@@ -203,7 +207,11 @@ func (s *UserSession) OpenPositionWithTpSl(
 
 	// Fresh exchange state, not the local cache: manual/untracked positions
 	// must never be merged into a new bot trade.
-	positions, err := s.Okx.OpenPositions(ctx)
+	client := s.OkxClient()
+	if client == nil || client.EntryAccountFingerprint() == "" {
+		return nil, errors.New("OKX client is not configured")
+	}
+	positions, err := client.OpenPositions(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("verify exchange positions before entry: %w", err)
 	}
@@ -214,15 +222,32 @@ func (s *UserSession) OpenPositionWithTpSl(
 		return nil, err
 	}
 
-	orderID, err := s.Okx.PlaceMarket(
+	intent := models.EntryIntent{
+		ID: uuid.New(), UserID: s.User.TelegramID, InstID: sig.InstID,
+		Account: client.EntryAccountFingerprint(), CreatedAt: time.Now().UTC(),
+		PosSide: posSide, Strategy: string(sig.Strategy), Timeframe: sig.TF,
+		Size: params.Size, StopLoss: params.SL, TakeProfit: params.TP,
+		SignalPrice: sig.Price, ContractValue: params.SizeMeta.CtVal, Leverage: int64(params.Leverage),
+	}
+	if err := s.Repo.ReserveEntry(ctx, intent); err != nil {
+		return nil, fmt.Errorf("reserve entry: %w", err)
+	}
+	orderID, err := client.PlaceEntryMarket(
 		ctx,
 		sig.InstID,
 		params.Size,
 		sideInt,
 		params.Leverage,
-		openType,
+		intent.ClientID(),
 	)
 	if err != nil {
+		if definitiveEntryRejection(err) {
+			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if discardErr := s.Repo.DiscardEntryIntent(saveCtx, intent); discardErr != nil {
+				s.Logger.Warn("could not release rejected entry", zap.String("instId", sig.InstID), zap.Error(discardErr))
+			}
+			cancel()
+		}
 		return nil, s.entryRestrictions.record(ctx, s.Repo, s.User.TelegramID, sig.InstID, fmt.Errorf("PlaceMarket: %w", err))
 	}
 
@@ -233,7 +258,7 @@ func (s *UserSession) OpenPositionWithTpSl(
 	entryPrice := params.Entry
 	entryAt := time.Now().UTC()
 	researchExpectedSize := params.Size
-	entryFills, fillErr := s.Okx.WaitOrderFills(ctx, sig.InstID, orderID, params.Size, 3*time.Second)
+	entryFills, fillErr := client.WaitOrderFills(ctx, sig.InstID, orderID, params.Size, 3*time.Second)
 	if fillErr != nil {
 		s.Logger.Warn("entry fill reconciliation failed; using signal price",
 			zap.Error(fillErr),
@@ -252,27 +277,28 @@ func (s *UserSession) OpenPositionWithTpSl(
 	}
 
 	result := &models.OpenResult{
+		EntryID: intent.ID,
 		PosSide: posSide,
 		Entry:   entryPrice,
 		EntryAt: entryAt,
 		OrderID: orderID,
 		Fills:   entryFills,
 	}
-	slAlgoID, slErr := s.Okx.PlaceSingleAlgo(ctx, sig.InstID, posSide, params.Size, params.SL, false)
+	slAlgoID, slErr := client.PlaceSingleAlgo(ctx, sig.InstID, posSide, params.Size, params.SL, false)
 	if slErr == nil && strings.TrimSpace(slAlgoID) == "" {
 		slErr = errors.New("OKX returned success without a stop order ID")
 	}
 
 	var protectionErr error
 	if slErr != nil {
-		if _, closeErr := s.Okx.CloseMarket(ctx, sig.InstID, posSide, params.Size); closeErr != nil {
+		if _, closeErr := client.CloseMarket(ctx, sig.InstID, posSide, params.Size); closeErr != nil {
 			protectionErr = fmt.Errorf("place SL: %w; emergency close: %v", slErr, closeErr)
 		} else {
 			protectionErr = fmt.Errorf("place SL: %w; emergency close order submitted", slErr)
 		}
 	} else {
 		result.SLAlgoID = slAlgoID
-		tpAlgoID, tpErr := s.Okx.PlaceSingleAlgo(ctx, sig.InstID, posSide, params.Size, params.TP, true)
+		tpAlgoID, tpErr := client.PlaceSingleAlgo(ctx, sig.InstID, posSide, params.Size, params.TP, true)
 		if tpErr != nil {
 			s.Notifier.SendF(ctx, s.User.TelegramID,
 				"⚠️ [%s] TP не выставлен на OKX: %v", sig.InstID, tpErr)
@@ -326,6 +352,9 @@ func (s *UserSession) Status(ctx context.Context) ([]models.OpenPosition, error)
 func (s *UserSession) upsertTrailState(st *models.PositionTrailState) {
 	s.TrailMu.Lock()
 	defer s.TrailMu.Unlock()
+	if s.TrailStates == nil {
+		s.TrailStates = make(map[models.PosKey]*models.PositionTrailState)
+	}
 	s.TrailStates[helper.TrailKey(st.InstID, st.PosSide)] = st
 }
 
@@ -368,8 +397,13 @@ func (s *UserSession) UpdateSettings(cfg models.Settings) {
 }
 
 func (s *UserSession) UpdateOKXClient(user *models.UserSettings) {
+	s.TrailExecMu.Lock()
+	defer s.TrailExecMu.Unlock()
 	s.okxMu.Lock()
 	defer s.okxMu.Unlock()
+	if s.Okx != nil && s.Okx.MatchesCredentials(user.Settings.TradingSettings) {
+		return
+	}
 	s.Okx = okx_client.NewClient(user)
 }
 

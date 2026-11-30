@@ -53,6 +53,9 @@ type OpenPosition struct {
 	UnrealizedPnL float64 `json:"upl,string"`
 	UnrealizedPct float64 `json:"uplRatio,string"`
 	Side          string
+	MarginMode    string `json:"-"`
+	RawSide       string `json:"-"`
+	LastTradeID   string `json:"-"`
 
 	Qty     float64
 	Entry   float64
@@ -60,6 +63,23 @@ type OpenPosition struct {
 	TP      float64
 	Status  string // OPEN/CLOSED
 	Updated time.Time
+}
+
+// ExchangePositionView is a read-only position without a trade record.
+type ExchangePositionView struct {
+	Symbol         string  `json:"symbol"`
+	Side           string  `json:"side"`
+	MarginMode     string  `json:"margin_mode,omitempty"`
+	Size           float64 `json:"size"`
+	EntryPrice     float64 `json:"entry_price,omitempty"`
+	CurrentPrice   float64 `json:"current_price,omitempty"`
+	RecoveryReason string  `json:"recovery_reason,omitempty"`
+}
+
+type ExchangePositionSnapshot struct {
+	At        *time.Time             `json:"at"`
+	Stale     bool                   `json:"stale"`
+	Untracked []ExchangePositionView `json:"untracked"`
 }
 
 type PositionTrailState struct {

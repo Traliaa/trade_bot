@@ -141,11 +141,12 @@ func NewTradingSettingsFromDefaults(userID int64, cfg *config.Config) *UserSetti
 }
 
 type UserStatus struct {
-	LastSignal         *SignalSnapshot `json:"last_signal"`
-	BotRunning         bool            `json:"bot_running"`
-	Account            AccountSnapshot `json:"account"`
-	OpenTrades         []TradeRecord   `json:"open_trades"`
-	OpenPositionsCount int             `json:"open_positions_count"`
+	LastSignal         *SignalSnapshot           `json:"last_signal"`
+	BotRunning         bool                      `json:"bot_running"`
+	Account            AccountSnapshot           `json:"account"`
+	OpenTrades         []TradeRecord             `json:"open_trades"`
+	OpenPositionsCount int                       `json:"open_positions_count"`
+	ExchangePositions  *ExchangePositionSnapshot `json:"exchange_positions,omitempty"`
 }
 
 // SignalSnapshot contains public strategy data, not a user's order or candle history.

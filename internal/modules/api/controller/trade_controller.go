@@ -157,10 +157,11 @@ func (c *TradeController) ApplySettings(w http.ResponseWriter, r *http.Request) 
 }
 
 type statusResponse struct {
-	LastSignal *models.SignalSnapshot `json:"last_signal"`
-	BotRunning bool                   `json:"bot_running"`
-	Account    models.AccountSnapshot `json:"account"`
-	OpenTrades []models.TradeRecord   `json:"open_trades"`
+	LastSignal        *models.SignalSnapshot           `json:"last_signal"`
+	BotRunning        bool                             `json:"bot_running"`
+	Account           models.AccountSnapshot           `json:"account"`
+	OpenTrades        []models.TradeRecord             `json:"open_trades"`
+	ExchangePositions *models.ExchangePositionSnapshot `json:"exchange_positions,omitempty"`
 }
 
 func (c *TradeController) StatusForUser(w http.ResponseWriter, r *http.Request) {
@@ -176,10 +177,11 @@ func (c *TradeController) StatusForUser(w http.ResponseWriter, r *http.Request) 
 	}
 
 	writeJSON(w, statusResponse{
-		LastSignal: status.LastSignal,
-		BotRunning: status.BotRunning,
-		Account:    status.Account,
-		OpenTrades: status.OpenTrades,
+		LastSignal:        status.LastSignal,
+		BotRunning:        status.BotRunning,
+		Account:           status.Account,
+		OpenTrades:        status.OpenTrades,
+		ExchangePositions: status.ExchangePositions,
 	})
 }
 

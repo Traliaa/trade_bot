@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -39,7 +40,7 @@ func TestCaptureOnOffTradeParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	for _, f := range []string{"0003_add_trade_history.sql", "0007_instrument_entry_blocks.sql", "0008_add_research_entry_snapshot.sql"} {
+	for _, f := range []string{"0003_add_trade_history.sql", "0007_instrument_entry_blocks.sql", "0008_add_research_entry_snapshot.sql", "0009_entry_intents.sql"} {
 		raw, err := os.ReadFile("../../../../migrations/" + f)
 		if err != nil {
 			t.Fatal(err)
@@ -52,6 +53,7 @@ func TestCaptureOnOffTradeParity(t *testing.T) {
 	}
 	old := http.DefaultTransport
 	defer func() { http.DefaultTransport = old }()
+	clientOrderID := regexp.MustCompile(`"clOrdId":"[0-9a-f]{32}"`)
 	for _, tc := range []struct {
 		failSL, failClose bool
 	}{{}, {failSL: true}, {failSL: true, failClose: true}} {
@@ -70,7 +72,8 @@ func TestCaptureOnOffTradeParity(t *testing.T) {
 					if r.Body != nil {
 						raw, _ = io.ReadAll(r.Body)
 					}
-					calls = append(calls, r.Method+" "+r.URL.RequestURI()+" "+string(raw))
+					bodyForComparison := clientOrderID.ReplaceAllString(string(raw), `"clOrdId":"<generated>"`)
+					calls = append(calls, r.Method+" "+r.URL.RequestURI()+" "+bodyForComparison)
 					body := ""
 					switch r.URL.Path {
 					case "/api/v5/public/instruments":

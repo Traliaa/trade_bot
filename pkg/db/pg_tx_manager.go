@@ -53,7 +53,7 @@ func (m *PgTxManager) inTx(
 	pool *pgxpool.Pool,
 	options pgx.TxOptions,
 	f func(ctxTx context.Context, tx pgx.Tx) error,
-) error {
+) (err error) {
 	tx, err := pool.BeginTx(ctx, options)
 	if err != nil {
 		return fmt.Errorf("failed to begin tx, err: %w", err)
@@ -71,9 +71,8 @@ func (m *PgTxManager) inTx(
 		}
 	}()
 
-	err = f(ctx, tx)
-	if err != nil {
-		return fmt.Errorf("failed to run fn, err: %w", err)
+	if runErr := f(ctx, tx); runErr != nil {
+		return fmt.Errorf("failed to run fn, err: %w", runErr)
 	}
 
 	return nil

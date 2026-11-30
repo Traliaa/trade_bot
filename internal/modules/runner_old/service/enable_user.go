@@ -51,8 +51,6 @@ func (r *Service) EnableUser(ctx context.Context, user *models.UserSettings) (*s
 	r.users[u.TelegramID] = sess
 	r.mu.Unlock()
 
-	go sess.PositionCacheWorker(runCtx)
-
 	if sess.User.Premium {
 		go sess.PositionGuardWorker(runCtx)
 	}
@@ -74,6 +72,7 @@ func (r *Service) EnableUser(ctx context.Context, user *models.UserSettings) (*s
 			zap.Int64("userID", user.TelegramID),
 		)
 	}
+	go sess.PositionCacheWorker(runCtx)
 	go sess.TradeHistoryWorker(runCtx)
 
 	go sess.StartAccountRefresher(ctx, 10*time.Minute)

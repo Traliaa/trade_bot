@@ -7,3 +7,5 @@ Apply only to the existing trade-bot namespace. The runtime Secret trade-bot-run
 The backend uses StatefulSet OnDelete. An image or Pod-template update requires a controlled stop and confirmation that the previous process exited before starting the replacement; never force-delete a partitioned backend.
 
 Argo sync is manual, without prune. Publishing these files does not enable CI or automatically rebuild images.
+
+Apply `migrations/0009_entry_intents.sql` before deploying the backend with entry recovery. The k3s image starts the bot directly. It does not run SQL migrations. The previous backend can run with the new table during rollout or rollback. Keep the table and reconcile unresolved entry intents before reverting the backend, since older images cannot read the journal.
