@@ -127,7 +127,7 @@
               }
             ],
             "nodeSelector": {
-              "kubernetes.io/hostname": "k3s-dacha"
+              "kubernetes.io/hostname": "k3s-home"
             }
           }
         }
